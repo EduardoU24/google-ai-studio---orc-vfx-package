@@ -1,0 +1,93 @@
+{
+  "packId": "orc-foundry",
+  "name": "@orc/vfx-foundry",
+  "version": "1.0.0",
+  "rendererTarget": "three@^0.186.1 (WebGPURenderer + TSL, pure WebGPU)",
+  "externalAssets": 0,
+  "counts": {
+    "totalRecipes": 39,
+    "spells": 22,
+    "impacts": 6,
+    "props": 11,
+    "sequences": 6,
+    "entries": 39,
+    "existingSnapshotEntries": 30,
+    "retiredCompatibilityMappings": 11,
+    "energyLooks": 10,
+    "geometryRoles": 9
+  },
+  "energyLooks": [
+    { "id": 0, "name": "Fire", "orcCore": true },
+    { "id": 1, "name": "Lightning", "orcCore": true },
+    { "id": 2, "name": "Arcane", "orcCore": true },
+    { "id": 3, "name": "Frost", "orcCore": true },
+    { "id": 4, "name": "Holy", "orcCore": true },
+    { "id": 5, "name": "Smoke", "orcCore": true },
+    { "id": 6, "name": "Nature", "orcCore": false },
+    { "id": 7, "name": "Acid", "orcCore": false },
+    { "id": 8, "name": "Shadow", "orcCore": false },
+    { "id": 9, "name": "Force", "orcCore": false }
+  ],
+  "recommendedFutureFamilyEnumExpansion": [
+    "Acid (currently mapped to Nature in IVfxEntry)",
+    "Poison (currently mapped to Nature in IVfxEntry)",
+    "Necrotic (currently mapped to Shadow in IVfxEntry)",
+    "Radiant (currently mapped to Light in IVfxEntry)",
+    "Force (currently mapped to Arcane in IVfxEntry)",
+    "Thunder (currently mapped to Storm in IVfxEntry)",
+    "Psychic (recommended for Psionic spell family)"
+  ],
+  "budgets": {
+    "maxPeakDrawsPerSpell": 6,
+    "maxPeakDrawsPerProp": 5,
+    "defaultCostCeiling": 180,
+    "particleDrawsPerSystem": 1,
+    "townTriangleAllocation": 60000
+  },
+  "recipes": [
+    "spell.arcane-missile",
+    "spell.arcane-missile.impact",
+    "spell.arcane-barrage",
+    "spell.arcane-barrage.impact",
+    "spell.fireball",
+    "spell.fireball.impact",
+    "spell.frost-nova",
+    "spell.lightning-bolt",
+    "spell.lightning-ray",
+    "spell.chain-lightning",
+    "spell.radiant-smite",
+    "spell.healing-circle",
+    "spell.aegis",
+    "spell.wall-of-fire",
+    "spell.cone-of-cold",
+    "spell.acid-breath",
+    "spell.shadow-bolt",
+    "spell.shadow-bolt.impact",
+    "spell.entangle",
+    "spell.magic-missile-volley",
+    "spell.magic-missile-volley.impact",
+    "spell.thunderwave",
+    "spell.portal-gate",
+    "spell.ritual-circle",
+    "spell.poison-cloud",
+    "spell.meteor",
+    "spell.meteor.impact",
+    "spell.veil",
+    "prop.brazier",
+    "prop.campfire",
+    "prop.torch-sconce",
+    "prop.hanging-lantern",
+    "prop.forge",
+    "prop.chimney-smoke",
+    "prop.crystal-cluster",
+    "prop.ward-obelisk",
+    "prop.portal-arch",
+    "prop.shrine-radiance",
+    "prop.tesla-coil"
+  ],
+  "dependencies": {
+    "peer": {
+      "three": "^0.186.1"
+    }
+  }
+}

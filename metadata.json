@@ -1,0 +1,6 @@
+{
+  "name": "ORC VFX Foundry",
+  "description": "Procedural Three.js WebGPU/TSL visual effects library, recipe catalog, and interactive tabletop showroom for ORC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

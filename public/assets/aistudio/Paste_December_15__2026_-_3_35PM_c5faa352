@@ -1,0 +1,297 @@
+
+
+# 1. WHAT ORC'S VFX SYSTEM IS TODAY
+
+ORC is a virtual tabletop built as a monorepo: headless TypeScript core, SvelteKit front, Go backend.
+
+Core VFX law:
+
+- `orc.vfx` is a headless service in core. Core resolves **which effect, anchored where, at what scale, when** and emits instance events. Core never imports Three.js, shaders, textures, or asset paths.
+- The front renders through **pack realizers**. An effect entry names `pack` + `effect`; a registered realizer implements spawn/update/despawn/cost.
+- **Effects are entries**, never hardcoded imports in components.
+- **Budgeted**: each entry has authored `cost`, `priority`, `cooldownMs`; the service keeps a cost ceiling and steals instances using a declared policy (`Oldest`, `Furthest`, `LowestPriority`, `Smallest`, `None`). A twelve-token area effect must degrade before frames drop.
+- **Anchored by data**: anchors are Cell, Fixture, Actor, World, Camera, Between. Callers pass a tile/actor/fixture, never world math.
+- **Shared vs local**: `Shared` effects replicate as cue intents, never per-particle state. Local UI feedback is not shared.
+- **Deterministic**: variation comes from seeded randomness (`orc.rng`); time comes from the shared session clock (`orc.time`). Every peer must draw the same frame of the same effect. Late joiners must be able to compute the correct phase from elapsed time.
+- **Silent failure**: a missing effect or missing realizer renders nothing and logs; it never throws or stalls the scene.
+- **VFX does not compose scenes, own assets, know the renderer, or decide gameplay.** Feels calls VFX. Audio is paired through `soundSlug`; VFX asks Audio, never the reverse.
+
+Current implementation state:
+
+- Core V0 + V1 shipped: contracts, entry schema, instance lifecycle, handles, cooldowns, budget/stealing, events.
+- The curated built-in kit has **30 entries** across pack ids `native-impact`, `uma1`, `tdd2`, `spellfx`, `shapeglow`, `compose`.
+- Four old Unity ports were retired (`arsenal`, `topdownfx`, `tde`, `arpg`); their assets still exist in `front/static/vfx` but their engines were deleted and must **not** be reused or copied into this package. Eleven entries currently have `pack: ''`, `effect: ''` and render nothing.
+- Production rendering today: `ProductionVfxRealizer` implements only pack `native-impact`, effect `fire` (a simple additive sphere + ring). Separately, a native TSL fireball is mounted from board act resolution (`mountBoardFireballs`) and computes from `orc.time` + `orc.rng`. The general `orc.vfx` path is not yet backed by a broad procedural realizer. That is the gap this package should fill.
+- Existing native TSL work lives under `front/src/lib/orc/vfx/`: shared node library, fireball, shapeglow TSL port, ribbon kernel, plus board-native TSL effects such as brazier fire and surface weather.
+- Renderer target: Three.js `0.186.x`, `WebGPURenderer` and **TSL** (`three/webgpu`, `three/tsl`). Author in TSL only; never hand-write WGSL or GLSL. TSL is chosen partly because it compiles to both WGSL and GLSL for a future WebGL2 fallback.
+- Main full-frame budget target is mainstream 60 FPS: GPU work p95 12 ms, CPU p95 8 ms, frame interval p95 18.5 ms / p99 25 ms. The town working allocation gives **all VFX/props/selection about 60,000 submitted triangles** and draw calls are a scarce shared resource. VFX is bound by draw submission and overdraw; count both.
+
+Current front dependencies the package must respect or mirror:
+
+- `three` `^0.186.1` (`three/webgpu`, `three/tsl`), `@types/three`.
+- ORC node library contract names: `IVfxShapeArgs` (`mask`, `gradient`, `domain`), `IVfxEnergyArgs`, `IVfxEnergyUniforms`, `IVfxClock` (`seconds`, `rate`, `motion`), `IVfxLifetime` (`bornAt`, `duration`, `fadeIn`, `hold`, `fadeOut`, `seed`), `EVfxEnergy` (existing values: Fire=0, Lightning=1, Arcane=2, Frost=3, Holy=4, Smoke=5 — preserve these numbers; new looks append at 6+).
+- Existing helpers to mirror in API shape: `createClock`, `createLifetime`, `respawn`, `isExpired`, `createEnergyUniforms`, `energyArgs`, `energyNode`, `radialShape`, `ringShape`, `meshShape`, `withDomain`, `withMask`, `billboardClipPosition`, `scaledClipPosition`, `applyRibbonKernel`, `createRibbonUniforms`, `EVfxRibbonKind`, `EVfxRibbonThickness`, `EVfxRibbonCamera`, `ribbonShape`, `normalizedAge`, `stageEnvelope`, `seededUnit`, `seededVariation`.
+- The showroom does NOT need to import ORC or Svelte. It runs as a standalone AI Studio app and contains the package source under `src/orc-vfx-foundry/` plus the showcase under `src/`.
+- Use the AI Studio app stack only for the showcase shell. Everything under `src/orc-vfx-foundry/` must be framework-agnostic TypeScript with no React/JSX/Next imports, no DOM/window/document access, no CSS, no browser-only globals. Only `three` may be an external runtime dependency.
+
+---
+
+# 2. CURRENT ORC ENTRY SCHEMA AND FLAGS
+
+Mirror these contracts in the package (locally, without importing ORC):
+
+```ts
+interface IVfxColor { r: number; g: number; b: number; a: number }
+
+interface IVfxStyle {
+  scale: number
+  tint: IVfxColor
+  speed: number      // playback rate multiplier, 1 = authored
+  opacity: number    // 0..1
+}
+
+interface IVfxEntry {
+  _kind: 'vfx'
+  slug: string
+  name: ILocalizedEntry   // en, es, de, fr, zh, jp
+  desc: ILocalizedEntry   // en, es, de, fr, zh, jp
+  type: EVfxTypeFlags
+  flags_family: EVfxFamilyFlags
+  flags: EVfxEntryFlags
+  flags_extra: EVfxFlagsExtra
+  flags_visibility: number
+  flags_rarity: number
+  flags_genre: number
+  contents: IVfxEntryContent[]
+  pack: string
+  effect: string
+  anchor: EVfxAnchorKind
+  style: IVfxStyle
+  durationMs: number       // 0 = pack decides / loops
+  load: EVfxLoadPolicy
+  preload: EBoardPreloadFlags
+  cost: number
+  priority: number
+  cooldownMs: number
+  soundSlug: string        // '' = none
+}
+```
+
+Enums / bit values (keep exact numbers):
+
+```ts
+EVfxAnchorKind: None=0, Cell=1, Fixture=2, Actor=3, World=4, Camera=5, Between=6
+EVfxLoadPolicy: Resident=0, OnDemand=1
+EVfxStealPolicy: None=0, Oldest=1, Furthest=2, LowestPriority=3, Smallest=4
+EVfxTrajectoryKind: None=0, Linear=1, Arc=2, Homing=3, Bezier=4, Orbit=5
+
+EVfxTypeFlags:
+  None=0, Burst=1<<0, Aura=1<<1, Beam=1<<2, Projectile=1<<3, Decal=1<<4, Screen=1<<5
+
+EVfxFamilyFlags:
+  None=0, Arcane=1<<0, Fire=1<<1, Frost=1<<2, Storm=1<<3, Nature=1<<4,
+  Light=1<<5, Shadow=1<<6, Physical=1<<7, Interface=1<<8
+
+EVfxEntryFlags:
+  None=0, Enabled=1<<0, Loops=1<<1, BuiltIn=1<<2,
+  Positional=1<<10, Shared=1<<11, GmOnly=1<<12, CrossesBoards=1<<13,
+  Billboard=1<<14, GroundDecal=1<<15, FitsFootprint=1<<16, IsDirty=1<<30
+
+EBoardPreloadFlags: None=0, Blocking=1<<0, Cinematic=1<<1, Idle=1<<2
+```
+
+Template defaults (each entry spreads exactly one template and overrides what differs):
+
+- BURST: Burst; Enabled+BuiltIn+Positional+Shared; Cell; 900 ms; cost 10; priority 20; cooldown 60; Resident; Idle.
+- AURA: Aura; Enabled+Loops+BuiltIn+Positional+Shared; Actor; cost 20; priority 30; cooldown 0; OnDemand; Cinematic.
+- DECAL: Decal; Enabled+Loops+BuiltIn+Positional+Shared+GroundDecal+FitsFootprint; Cell; cost 6; priority 15; cooldown 0; Resident; Idle.
+- PROJECTILE: Projectile; Enabled+BuiltIn+Positional+Shared; Between; cost 12; priority 25; cooldown 0; OnDemand; Idle.
+- BEAM: Beam; Enabled+Loops+BuiltIn+Positional+Shared; Between; cost 8; priority 22; cooldown 0; Resident; Idle.
+- SCREEN: Screen; Enabled+BuiltIn+Billboard; Interface; None; cost 2; priority 5; cooldown 0; Resident; Blocking; not Shared/Positional.
+
+ORC published slug set — keep as a read-only snapshot in the package (`existing-entries.json`). The table columns are: slug | name | shape/family | anchor | pack/effect | duration ms / load / preload | extra flags beyond Enabled+BuiltIn | cost/priority/cooldown.
+
+```text
+impact.fire | Fire Burst | Burst/Fire | Cell | native-impact/fire | 900 / Resident / Idle | Positional+Shared | 10/20/60
+nova.frost | Frost Nova | Burst/Frost | Actor | -/- | 1400 / Resident / Idle | Positional+Shared+FitsFootprint | 25/25/60
+aura.arcane | Arcane Aura | Aura/Arcane | Actor | -/- | 0 / OnDemand / Cinematic | Loops+Positional+Shared | 20/30/0
+shield.frost | Frost Dome | Aura/Frost | Actor | -/- | 0 / OnDemand / Cinematic | Loops+Positional+Shared+FitsFootprint | 24/30/0
+enchant.light | Light Enchantment | Aura/Light | Fixture | -/- | 0 / OnDemand / Idle | Loops+Positional+Shared | 12/18/0
+bolt.shadow | Shadow Bolt | Projectile/Shadow | Between | -/- | 0 / OnDemand / Idle | Positional+Shared | 12/25/0
+column.fire | Pillar of Flame | Burst/Fire | Cell | uma1/vfx_MagicAbility_Column_Fire | 1600 / OnDemand / Idle | Positional+Shared | 18/20/60
+spikes.ice | Ice Spikes | Burst/Frost | Cell | uma1/vfx_MagicAbility_Spikes_Ice | 1100 / Resident / Idle | Positional+Shared | 14/20/60
+heal.circle | Healing Circle | Decal/Nature | Actor | uma1/vfx_MagicAbility_HealCircle | 2000 / Resident / Idle | Positional+Shared+GroundDecal+FitsFootprint | 8/15/0
+comet.blue | Blue Comet | Projectile/Frost | Between | uma1/vfx_Projectile_Comet_Blue | 0 / OnDemand / Idle | Positional+Shared | 14/25/0
+strike.hammer | Hammer Strike | Burst/Physical | Cell | -/- | 800 / Resident / Idle | Positional+Shared | 16/20/60
+barrier.fire | Wall of Fire | Aura/Fire | Cell | -/- | 0 / OnDemand / Cinematic | Loops+Positional+Shared | 22/30/0
+beacon.storm | Storm Beacon | Aura/Storm | Cell | -/- | 0 / OnDemand / Cinematic | Loops+Positional+Shared+GmOnly | 30/40/0
+scene.lava-glow | Lava Glow | Decal/Fire | World | tdd2/lavaGlow | 0 / OnDemand / Cinematic | Loops+Positional+Shared+CrossesBoards+GroundDecal | 30/45/0
+scene.smoke-plume | Smoke Plume | Aura/Physical | World | tdd2/plume | 0 / OnDemand / Cinematic | Loops+Positional+Shared+CrossesBoards | 18/35/0
+shield.energy | Energy Shield | Aura/Arcane | Actor | -/- | 0 / OnDemand / Cinematic | Loops+Positional+Shared+FitsFootprint | 22/30/0
+marker.click | Click Marker | Decal/Interface | Cell | -/- | 450 / Resident / Blocking | Positional+GroundDecal | 2/5/80
+marker.quest | Quest Marker | Aura/Interface | Actor | -/- | 0 / Resident / Idle | Loops+Positional+Shared+Billboard | 4/10/0
+spell.fireball | Fireball | Projectile/Fire | Between | spellfx/proj-fireball | 0 / OnDemand / Idle | Positional+Shared | 16/25/0
+spell.frostnova | Frost Ring | Burst/Frost | Actor | spellfx/ring-frostnova | 1200 / Resident / Idle | Positional+Shared+FitsFootprint | 22/20/60
+spell.portal | Portal | Aura/Arcane | Cell | spellfx/portal-gate | 0 / OnDemand / Cinematic | Loops+Positional+Shared+CrossesBoards | 26/35/0
+area.circle | Area — Circle | Decal/Interface | Cell | shapeglow/areaCircle | 0 / Resident / Blocking | Loops+Positional+Shared+GroundDecal+FitsFootprint | 3/12/0
+area.cone | Area — Cone | Decal/Interface | Actor | shapeglow/cone45 | 0 / Resident / Blocking | Loops+Positional+Shared+GroundDecal | 3/12/0
+beam.ray | Beam — Ray | Beam/Interface | Between | shapeglow/rayBeam | 0 / Resident / Blocking | Loops+Positional+Shared | 4/22/0
+select.pulse | Selection Pulse | Decal/Interface | Actor | shapeglow/auraPulse | 0 / Resident / Blocking | Loops+Positional+GroundDecal | 2/8/0
+ui.sweep | Interface Sweep | Screen/Interface | None | shapeglow/radarSweep | 700 / Resident / Blocking | (none) | 2/5/0
+ui.horizon | Horizon Flow | Screen/Interface | Camera | shapeglow/arcFlow | 0 / Resident / Cinematic | Loops+Billboard | 3/5/0
+cast.arcane | Arcane Cast | Burst/Arcane | Actor | compose/arcaneCast | 1100 / Resident / Idle | Positional+Shared | 12/20/60
+ritual.circle | Ritual Circle | Decal/Arcane | Cell | compose/ritualCircle | 0 / OnDemand / Cinematic | Loops+Positional+Shared+GmOnly+GroundDecal | 14/35/0
+ley.lines | Ley Lines | Beam/Arcane | World | compose/leyLines | 0 / OnDemand / Idle | Loops+Positional+Shared+CrossesBoards | 16/30/0
+```
+
+All existing entries have `style` at authored scale 1, speed 1, opacity 1 (except `scene.smoke-plume` 0.85 opacity/0.8 speed, `marker.click` 0.8 opacity, `select.pulse` 0.9 opacity/0.9 speed, `ui.horizon` 0.7 opacity/0.6 speed, `ley.lines` 0.8 opacity/0.5 speed, `heal.circle` 1.2 scale), white tint except the few explicit tints. `soundSlug` is non-empty only on `strike.hammer` (`token.land`), `marker.click` (`ui.click`) and `ui.sweep` (`ui.wheel-open`).
+
+---
+
+# 3. WHAT ORC'S SPELL CONTENT ACTUALLY NEEDS
+
+The package should be driven by the game's real content distribution, not just fireballs:
+
+- ~477 spell entry files / ~486 entry objects exist.
+- Source families: Arcane 330, Divine 95, Primal 52, Natural 5, Psionic 1. **80.3% of spells carry no elemental damage tag.** Arcane/generic luminous magic is far more common than fire.
+- Elemental damage occurrences: Necrotic 18, Fire 17, Radiant 16, Cold 13, Force 11, Poison 9, Lightning 5, Thunder 5, Acid 0. Acid appears heavily in creature breath weapons (8 breath entries, 41 creature entries).
+- There are 59 breath weapons, all decomposable as actor origin + instant delivery + one area shape + one energy (Fire 14, Cold 11, Lightning 8, Acid 8; cone and line only).
+- Only 61 of 392 explicit spell area templates have a real area; four ground shapes cover all real area cases: cone, line, cylinder/circle, sphere (cube is the same ground-decal system with a square footprint). **`BOLT` uses shape Sphere with size 0 — it is a single-target bolt, not a sphere. Always check `area.size` before drawing an area.**
+- 17 conditions and hundreds of self/actor-range spells imply persistent token layers: rings, shells, badges, footprint decals, soft auras. These are high-value and mostly need no explosion energy.
+- Authored `VisualDescription` prose is dominated by words such as light, glowing, faint, motes, wisps, mist, embers, sparks, runes, sigils, translucent, spectral, luminous. Favor stylized luminous FlatKit fantasy over noisy photoreal particle soup.
+
+Implications for this package:
+
+1. Build equal first-class looks for **Arcane, Divine/Radiant and Primal/Nature**, not just Fire.
+2. Include generic non-elemental layers usable across most spells: charge arcs, glyph rings, motes, residual glow, fog/mist, linking beams, impact flashes, dissolve trails.
+3. Include prop/ambient and persistent token effects, not only one-shot spell explosions.
+4. VFX never decides mechanics, damage, area size, duration or targeting. The entry/recipe data is presentation only.
+
+---
+
+# 4. REQUIRED REUSABLE VOCABULARY
+
+Build a small composable library, not one bespoke shader per effect. Every effect is assembled from:
+
+A. **Geometry roles** (where it is / what shape it has):
+- `BillboardFlash`: camera-facing radial SDF quad, flash / glow / motes / halo.
+- `GroundDecal`: circle / ring / sector / cone / line-rectangle / square decal on XZ plane, slightly above the surface.
+- `Shell`: closed mesh shell (sphere/hemisphere/capsule/box) using fresnel coverage for shields, domes, force surfaces.
+- `Pillar`: vertical volume/curtain for columns, smite beams, smoke plumes, light shafts.
+- `Ribbon`: camera-facing 3D ribbon along an arc-length-sampled path for trails, beams, lightning, chains.
+- `InstancedSparks`: one instanced draw for sparks, embers, motes, droplets, shards, bubbles; per-instance seed/direction/speed/size via attributes; position computed in the shader from age.
+- `RingWave`: expanding ground ring / nova / shockwave.
+- `PropMesh`: simple original low-poly host geometry (brazier bowl, logs, torches, crystals, obelisk, portal frame, vent stones) shaded with a cheap node material plus emissive/VFX layers. No imported models/textures.
+
+B. **Energy looks** (how it reads, independent of geometry). Implement exactly one shared signature over `IVfxEnergyArgs` and one shared compositor with color ramp, cel banding (3–5 steps, FlatKit-like), rim, turbulence, erosion/dissolve, HDR core. Preserve existing enum numbers and append new ones:
+
+- Fire=0: rising stretched fBm, hot core, orange/red, black-edged smoke suggestion.
+- Lightning=1: ridged filament noise, stepped strobe, white/blue core, high turbulence, minimal erosion.
+- Arcane=2: violet/cyan sigil-like luminous bands, drifting rotational flow, crisp inner ring, mid turbulence.
+- Frost=3: sharp faceted / crystalline noise, pale cyan-white core, deep blue edge, slow motion, hard bands.
+- Holy=4: golden ivory radiance, soft glow, rising motes/shafts, low turbulence.
+- Smoke=5: soft billowy fBm, low intensity, high softness, gray/warm dusk tint, rolling upward.
+- Nature/Primal=6: green-amber living growth; leaf/thorn/root or pollen-like directional flow; warm luminous sap.
+- Acid/Venom=7: yellow-green corrosive bubbles, irregular dissolve pits, sickly glow.
+- Shadow/Necrotic=8: dark violet/charcoal with cold inner violet rim, wispy tendrils, restrained intensity, fading edges.
+- Force=9: pale cyan-blue geometric ripples / concentric interference, high rim, clean sharp bands.
+
+All looks consume the same `IVfxShapeArgs` (`mask`, `gradient`, `domain`). The shape owns the noise space; the look may not reach past those three values to know whether it is drawing a flash, a shell, a fireball or a billboard. New looks may not have bespoke signatures.
+
+C. **Lifecycle envelopes** (timing as data, fractions not frame counts):
+- one-shot burst (fast attack / optional hold / smooth fade-out)
+- windup → release
+- sustained loop (seamless phase; supports late join via `bornAt`)
+- projectile flight (origin → travel → impact handoff)
+- lingering residual / fade-out
+- idle prop loop (subtle breathing/flicker; readable but calm)
+
+Use smoothstep-based fade-in/hold/fade-out (`stageEnvelope`), normalized age, and CPU twins (`normalizedAgeAt`, `stageEnvelopeAt`, `seededVariationAt`) for tests and pooling. Every element gets its own start/duration/fade fractions relative to its recipe. The fireball exemplar is: 220 ms cast flash, 900 ms arc flight, impact at 1120 ms, trail outlives the ball by 300 ms, impact shell 300 ms, ground ring 600 ms, 48 sparks 550 ms in one instanced draw; 6 meshes total, peak 4 concurrent draws. Use that quality bar for overlap and residual storytelling.
+
+D. **Runtime modifiers**: style scale/tint/speed/opacity; per-cast seed; quality tier (Low / Medium / High) that changes octave count, particle counts, number of layered elements and optional shell detail — **never hides the effect completely**; reduced-motion setting that drives the `motion` uniform toward 0 while the effect remains visible and static; playback rate driven by `speed` without changing alpha/color.
+
+Required recipe catalog — build **all of these as data-driven recipes**, reusing the same looks/roles/envelopes. Every recipe must render something visibly distinct and complete in the showcase:
+
+SPELLS (20):
+1. `spell.arcane-missile` — cast flash, arcane bolt with tapered ribbon trail, small impact sigil/sparks; windup-release.
+2. `spell.fireball` — cast flash, arcing fire ball with trail, spherical fire impact shell, ground ring/scorch, sparks + smoke; add a separate `spell.fireball.impact` impact recipe and sequence the pair.
+3. `spell.frost-nova` — expanding ground ring, ice crystal spikes/shards erupting, cold mist, brief flash; self/actor origin.
+4. `spell.lightning-bolt` — kinked ribbon/beam from caster to target with branches, bright impact flash and ground scorch; pinned endpoints, strobed.
+5. `spell.chain-lightning` — multi-hop arcs between a caster and three target cells, staggered pulses, impact flashes per hop.
+6. `spell.radiant-smite` — vertical pillar/beam from above, burst flash at target, radiating motes and lingering ring; divine.
+7. `spell.healing-circle` — ground sigil with rotating procedural glyph rings, soft green-gold pillar/motes, gentle pulse; lingering 2 s.
+8. `spell.aegis` — looping spherical/hemispherical force/arcane shell with fresnel rim, rotating bands, subtle hex/ripple pattern; attached aura.
+9. `spell.wall-of-fire` — line of looping fire curtains/pillars along a ground segment with embers; wall anchored along cells.
+10. `spell.cone-of-cold` — ground cone decal + cone-shaped volumetric frost/mist stream + ice particles, frost rim.
+11. `spell.acid-breath` — ground/air cone of yellow-green spray droplets, rolling mist, corrosive bubbling puddle at the far end.
+12. `spell.shadow-bolt` — dark violet projectile with wispy trailing smoke and necrotic impact ring/linger; restrained, non-neon.
+13. `spell.entangle` — ground ring with emerging thorn/vine-like procedural strands and rising leaf motes; nature/primal.
+14. `spell.magic-missile-volley` — 3–5 staggered force/arcane darts on curved paths with small trails and separate impact pops; instanced/shared program.
+15. `spell.thunderwave` — expanding force ring, pressure shell, ground dust, brief crackle; instant self-origin.
+16. `spell.portal-gate` — standing vertical portal disc with vortex flow, rim ring, drifting motes and arch-like frame; looping on a tile.
+17. `spell.ritual-circle` — large ground decal with concentric rotating SDF rune rings, slow pulses and upward light motes; GM/scene-scale.
+18. `spell.poison-cloud` — lingering rolling fog volume/decal with bubbling pockets and drifting spores; slow, oppressive, low-motion readable.
+19. `spell.meteor` — skyfall projectile with long trail, huge impact shell, shockwave ring, debris sparks and smoke; independent `spell.meteor.impact` impact recipe.
+20. `spell.veil` — subtle token aura/veil for invisibility or blessing: edge shimmer, faint wispy motes, soft ring, low opacity; proves the non-explosive persistent layer.
+
+PROPS / AMBIENT (10), each anchored to a fixture or world point, looping:
+21. `prop.brazier` — low-poly stone/metal brazier host + multi-tongue procedural flame, warm halo, rising embers, thin smoke.
+22. `prop.campfire` — stone ring + crossed logs + fire + embers + smoke; slightly wider and slower than brazier.
+23. `prop.torch-sconce` — wall sconce host + smaller fast flame, warm halo, occasional sparks.
+24. `prop.hanging-lantern` — hanging lantern host with gentle sway/pulse, warm core, few floating motes; calm.
+25. `prop.forge` — coal bed with glowing cracks, rising sparks, heat shimmer/distortion suggestion and thin smoke.
+26. `prop.chimney-smoke` — looped curling smoke plume with wind drift and density variation; no flame.
+27. `prop.crystal-cluster` — low-poly crystal cluster host with emissive inner veins, pulsing arcane halo and orbiting motes.
+28. `prop.ward-obelisk` — standing obelisk with carved rims, rotating sigil ring and vertical force/arcane veins.
+29. `prop.portal-arch` — larger standing portal with layered vortex disc, rim arcs, motes and subtle ground energy.
+30. `prop.shrine-radiance` — shrine/altar host with soft golden shaft/pillar, halo rings and slowly rising motes; cyclic breathing.
+
+For projectile spells that hand off to an impact, model `recipe.impact` as its own recipe, and a sequence/demo definition that plays projectile then impact. Do not bake impact timing into a monolithic component. Do not implement gameplay effects.
+
+---
+
+# 5. SHADER, TSL AND PERFORMANCE RULES (NON-NEGOTIABLE)
+
+1. **TSL only.** Use `three/webgpu` NodeMaterials (`MeshBasicNodeMaterial`, `SpriteNodeMaterial`, etc.) and `three/tsl` nodes. No raw GLSL/WGSL strings, no `ShaderMaterial`, no `onBeforeCompile` hacks, no copied old pack shaders.
+2. **No external assets inside the package.** Zero textures, atlases, models, fonts, audio, network calls. Everything procedural. The showcase shell may use system/Google fonts for UI only.
+3. **Shared clock, never Three's `time`.** Never import/use three's `time` node. `clock.seconds` comes from the host (`orc.time` / showcase virtual transport); `rate` and `motion` are separate uniforms. `motion = 0` freezes turbulence/flicker but leaves alpha and color intact. `rate` changes speed only.
+4. **Injected deterministic randomness.** Never `Math.random`, `Date.now`, `performance.now` inside the effect/package logic. Use seeded PCG/hash mixing (mirror the existing PCG-style `hash11` / `seededUnit` / `seededVariation` model), with CPU twins that match JS-side decisions. Seed comes from the host (`orc.rng`) and must be reproducible across peers and scrubs.
+5. **Uniforms for every runtime knob.** Any value a user/animation can change (intensity, tint, speed, scale, age inputs, erosion, turbulence, particle count control, etc.) must be a `uniform()` handle, not a JS literal. JS literals become ConstNodes baked into shader source and cause a new pipeline per value. Static topology/build-time choices (which look, which role, which quality layout, fixed math constants like lacunarity) may be literals/build branches.
+6. **No `int` uniforms.** The WebGL node backend corrupts integer uniform packing. Carry whole numbers as float uniforms and cast with `int()` inside the shader where a loop count is needed. Do not unroll dynamic loops.
+7. **Use `Fn(...).setLayout({ name, type, inputs })`** for reusable node functions (noise, SDF, ramps, envelopes, energy compositor). This emits real functions instead of inlining the graph at every use and pins types. Keep one shared energy compositor; changing the look's shading should be one edit.
+8. **Geometry is shared and pooled.** Fixed unit geometries live at module scope and are shared by all instances. Particle systems are a fixed-capacity instanced buffer (e.g. unit quads with per-instance attributes), one draw call, positions evaluated from age/time/seed in the node graph. Never allocate `BufferGeometry` or materials per frame or per particle. Trails are one static strip covering the full path, revealed by a head uniform; do not rebuild per frame. `respawn` re-arms pooled effects with uniform writes only.
+9. **Path and ribbon rules.** Use arc-length-uniform samples. The camera-facing ribbon kernel offsets along `normalize(cross(tangent, viewDir))` and must set the vertex node and `DoubleSide` together through a single helper (`applyRibbonKernel` pattern). Keep the inner-side curvature clamp and screen-consistent thickness. For lightning: displace in the normal/binormal plane, never along the tangent; gate jitter to zero at both endpoints with `sin(s * PI)`-style envelope; quantise kinks rather than smooth wobble; reroll path structure at 15–30 Hz into a preallocated buffer, with continuous subtle jitter from uniforms. For tubes/chains that need fixed orientation, use Three's `Curve.computeFrenetFrames`; do not reimplement parallel transport.
+10. **Blend/depth/coverage.** VFX materials are unlit, transparent, additive where appropriate, `depthWrite = false`, `depthTest = true`, explicit `side` (DoubleSide for ribbons). Ground decals sit a tiny epsilon above the surface with depth testing and must not z-fight. Explicitly keep geometry bounded to the effect's footprint; avoid huge screen-covering transparent quads and unbounded layered overdraw. Do not require bloom to read: HDR cores + additive are enough; bloom is optional showcase polish. Do not apply `fog = true` accidentally to additive VFX (set `fog = false` where relevant).
+11. **Deterministic + seekable.** Any frame can be computed directly from `seconds`, `bornAt`, `duration`, `seed`, and style; no accumulated per-frame state that breaks scrubbing or late join. `seek` and scrub must match real-time frames. Same seed = same scatter/shape on every peer.
+12. **Performance targets.** Aim for **≤ 6 draws peak per one-shot effect** (fireball's 6 meshes / peak 4 concurrent is the reference), **≤ 5 draws per prop**, one draw per particle system, no per-frame geometry allocation, no new pipelines after warmup from uniform changes. Keep individual effect triangle counts modest; VFX must fit inside the 60k all-pass town VFX allocation alongside selection rings and props. Detail/quality scales octave count, layer count and particle instance counts down; never produce NaN, black frames, or invisible effects at low quality. Add guards against divide-by-zero and degenerate geometry.
+13. **Silent failure.** Missing recipe, unknown effect id, invalid params, or missing backend must not throw inside the frame loop. Clamp invalid values, log a concise diagnostic, and draw nothing for that instance. Never freeze the render loop.
+14. **Code rules — write as if this package will be PR'd into ORC.** TypeScript strict. No `as any`, no `as unknown`, no double casts, no type-parameter assertions. No string union types for contracts — use enums; no boolean contract fields — use flags/bitfields; no optional fields on persisted contracts (optional fields are allowed only on `*Options` parameter bags). Name interfaces with `I` prefix. No anonymous inline object types in named contracts; declare named interfaces. No `Partial<T>` in interface fields. Return failures as values (or silent no-op for renderer) rather than swallowing exceptions. Keep comments for invariants/rationale, not narration.
+15. **Architecture boundary inside the package too.** `data/**` and `contracts/**` must not import Three. `nodes/**` is pure TSL graph authoring and does not construct renderers. `runtime/**` owns pools, budget, realizer adapter and driver. `recipes/**` are data. `showcase/**` is the only place that knows React/DOM. The realizer applies resolved instance state; it never computes anchors, lifetimes or budgets that belong to core.
+
+---
+
+# 6. SHOWCASE EXPERIENCE (AI STUDIO APP)
+
+Build a polished interactive showroom, not a debug grid.
+
+Scene:
+- A dark, moody ORC-style hex board vignette: roughly 11×11 hex cells, dark slate/basalt stone with subtle rim/bevel, low-poly edge walls or plinths, a few simple column/rock/tree silhouettes and token stand-ins (low-poly robed/knightly silhouettes or simple obelisk tokens) so spell scale reads. Use procedural materials/lights only. No external models/textures.
+- Top-down-ish tabletop camera, orbit/pan/zoom, reset/tabletop/close-up view presets. Effects must read from the tabletop angle and at overview distance, not only in close-up. Use ACES filmic tone mapping, sRGB output, optional subtle bloom that can be toggled and degrades gracefully. If WebGPU is unavailable, initialize `WebGPURenderer` with its WebGL2 backend (`forceWebGL`) so TSL still renders; show the active backend in the HUD. Never leave a black canvas without an explanatory visible error.
+- Consistent scale: one hex cell is roughly one world unit diameter; tokens ~1.2–1.8 units tall; 3-cell areas ~radius 1.8; column/pillar heights 3–5 units; decals lifted ~0.02. Ground effects follow the hex surface height (flat Y=0 is fine if consistent).
+
+UI layout (desktop-first, responsive, dark arcane atelier, obsidian/ink panels with warm brass/parchment accents, not a generic SaaS dashboard):
+- Hero canvas fills most of the viewport. Compact left catalog rail, right inspector, top title/status bar, bottom transport/timeline strip.
+- Catalog groups: **Spells**, **Props**, **All**; filter chips by energy family (Arcane, Fire, Frost, Storm, Divine, Primal, Acid, Shadow, Force, Smoke) and by shape/delivery (Projectile, Impact, Aura, Decal, Beam, Cone/Line, Ritual, Prop). Searchable cards with a tiny live thumbnail or glyph preview, recipe name, slug, family/type badge, duration and cost. Every card must be playable and visibly render; no placeholder cards.
+- Interaction: select a card → it becomes the active recipe. Click a hex cell to place the target / caster. "Cast" button (Space) plays a one-shot or toggles a loop. For projectiles/beams, show caster anchor and target anchor with a faint ground marker; travel the projectile from caster to target over its authored duration and trigger the impact recipe on arrival. "Cast on selected cell" and "Play sample" defaults should work immediately without requiring clicks.
+- Transport: play/pause, restart, loop toggle, speed (0.25x–2x), timeline scrubber 0–1 showing element timing bars (color-coded by role or layered), and a seed field with "reroll" and "replay same seed". Scrubbing must show the deterministic frame directly.
+- Inspector: recipe description, entries mapping, anchor, duration, cost/priority/cooldown, flags, list of elements/roles with their timing, and live style controls: tint swatch/preset, intensity, scale, opacity, speed, motion (Reduce Motion toggle drives motion toward 0 while effect stays visible), quality (Low/Medium/High). Show measured stats: active instances, draws, triangles, frame ms, FPS, programs/pipelines, budget used/ceiling. Counts must be measured from the renderer/scene where possible, not invented.
+- Budget demo: controls for budget ceiling, steal policy, and "Burst ×N" (e.g. cast 12 or 24 copies on random hex cells with a fixed seed). Show cost used, stolen instances, and that the cap holds while rendering remains smooth. "Clear all" must despawn and dispose cleanly.
+- "Package" tab/drawer: show the exportable package file tree, README summary, manifest JSON, entries JSON, recipes JSON, compatibility map, counts, and integration instructions. Provide client-side download buttons for at least `manifest.json`, `entries.json`, `recipes.json`, and ideally a ZIP of the whole `orc-vfx-foundry/` source folder (use a lightweight client-side approach; do not require a server). The code must really exist in the project at those paths, not be described only in UI copy.
+- Performance/stress quick buttons: "Showcase tour" (cycles several spells/props), "Stress 12 impacts" with budget, "Props row" (spawns all props on plinths). No automatic constant spawning on load; user-triggered or gentle optional ambient loop only.
+
+Visual quality bar:
+- Effects should look like a coherent ORC spell language: painterly FlatKit toon-ramp shading, luminous HDR cores, crisp reads, smooth envelopes, layered anticipation/action/residual, no flat colored circles as final results. Each recipe should have at least 2–3 visible beats or layers where appropriate (e.g. flash + core/travel + impact/linger; prop base + flame/vortex + embers/smoke).
+- Props must look like actual small diorama objects with simple procedural host geometry, not floating particle emitters.
+- Use distinct, harmonious palettes per energy family; preserve readability of silhouettes and ground zones. Avoid excessive noise, constant screen flashes, or full-screen bloom washout. Keep localized strobe safe (no rapid full-field flashing).
+
+---

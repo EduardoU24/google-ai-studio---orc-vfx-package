@@ -1,0 +1,33 @@
+{
+  "name": "@orc/vfx-foundry",
+  "version": "1.0.0",
+  "description": "Procedural Three.js WebGPU/TSL visual effects foundry, 10 energy looks, Markdown-serializable recipes, and OpenRollClient pack realizer.",
+  "license": "SEE LICENSE IN AGENTS.md (OpenRollClient Non-Commercial Open Source License)",
+  "homepage": "https://openrollclient.com",
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./contracts": "./contracts/types.ts",
+    "./data": "./data/catalog.ts",
+    "./markdown": "./data/markdown.ts",
+    "./nodes": "./nodes/energy.ts",
+    "./runtime": "./runtime/realizer.ts",
+    "./manifest.json": "./manifest.json",
+    "./AGENTS.md": "./AGENTS.md"
+  },
+  "peerDependencies": {
+    "three": "^0.186.1"
+  },
+  "keywords": [
+    "openrollclient",
+    "orc",
+    "vfx",
+    "three",
+    "tsl",
+    "webgpu",
+    "procedural",
+    "markdown"
+  ]
+}
